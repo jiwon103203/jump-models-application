@@ -51,7 +51,6 @@ and series the user removed (``--remove-series``) stay removed in every candidat
 
 import itertools
 import math
-import os
 import time
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -66,7 +65,7 @@ from features import (FEATURE_SETS, build_features, feature_horizon_set, feature
                       feature_series, feature_series_name, feature_set_columns,
                       normalize_horizon, resolve_pinned_features, resolve_removed_features,
                       resolve_removed_horizons)
-from rolling import refit_schedule, run_rolling_jm
+from rolling import refit_schedule, resolve_jobs, run_rolling_jm
 
 TRADING_DAYS = 252
 REMOVAL_MODES = ("auto", "exhaustive", "forward", "backward", "single", "none")
@@ -253,14 +252,6 @@ class SearchGroup:
     @property
     def name(self) -> str:
         return self.feature_set + (" log-dd" if self.log_dd else "")
-
-
-def resolve_jobs(jobs) -> int:
-    """Turn ``--search-jobs`` into a number of worker processes: 0 or negative means every core."""
-    jobs = int(jobs)
-    if jobs <= 0:
-        jobs = os.cpu_count() or 1
-    return max(1, jobs)
 
 
 def parse_feature_sets(sets) -> list:

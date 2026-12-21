@@ -12,12 +12,20 @@ By default the continuous variant of the model (CJM) is fitted, so that the regi
 day comes out as a probability rather than a 0/1 assignment; `cont=False` restores the
 discrete model of the article. Either way the reported `regime` is the most likely state,
 so everything downstream of the signal is unchanged.
+
+The jump penalty is fixed by default. With a grid of candidates (`penalty_grid`) it is
+selected anew at every re-estimation instead: the last six months of the training window are
+held out, every candidate is fitted on the rest of the window and infers the held-out months
+online, the one whose 0/1 strategy earns the best Sharpe ratio there wins, and the model is
+then refitted with it on the whole window, held-out months included
+(`select_jump_penalties`). Every step only uses days before the refit date.
 """
 
 import math
 import os
 import sys
 import warnings
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -34,6 +42,7 @@ from jumpmodels.preprocess import DataClipperStd, StandardScalerPD
 from jumpmodels.sparse_jump import SparseJumpModel
 from jumpmodels.utils import weighted_mean_cluster
 
+from backtest import SharpeScorer
 from sparse_pin import PinnedSparseJumpModel
 
 TRADING_DAYS = 252
@@ -42,6 +51,18 @@ MAX_ANCHOR_GAP_DAYS = 45       # tolerance between the 1st of the month and the 
 MODELS = ("jm", "sjm")         # the JM of the article, and the sparse JM with feature selection
 DEFAULT_GRID_SIZE = 0.05       # simplex mesh of the continuous JM: probabilities are multiples of it
 MAX_GRID_POINTS = 5000         # above this the DP over the simplex gets impractically slow
+DEFAULT_PENALTY_GRID = (5., 10., 25., 50., 75., 100.)   # jump penalty candidates, see `select_jump_penalties`
+DEFAULT_VAL_MONTHS = 6         # the end of the training window held out to select the jump penalty
+MIN_VAL_DAYS = 20              # below this, a validation Sharpe ratio is not worth selecting on
+PENALTY_STATUSES = ("best", "tie", "short_fit", "short_val", "failed")
+
+
+def resolve_jobs(jobs) -> int:
+    """Turn a ``--*-jobs`` option into a number of worker processes: 0 or negative means every core."""
+    jobs = int(jobs)
+    if jobs <= 0:
+        jobs = os.cpu_count() or 1
+    return max(1, jobs)
 
 
 def resolve_max_feats(max_feats, n_features: int, n_pinned: int = 0) -> float:
@@ -387,6 +408,358 @@ def refit_schedule(index, window: int = 3000, min_window: int = 500, start_date=
     return schedule
 
 
+############################################
+## Jump penalty selection
+############################################
+
+def parse_penalty_grid(grid) -> tuple:
+    """
+    Turn the jump penalty candidates -- a comma separated string such as ``"10,25,50"`` or an
+    iterable of numbers -- into a sorted tuple of distinct non-negative floats.
+    """
+    if isinstance(grid, str):
+        grid = [part for part in grid.replace(" ", "").split(",") if part]
+    try:
+        values = sorted({float(value) for value in grid})
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"점프 페널티 후보를 숫자로 읽지 못했습니다: {grid} ({exc})") from exc
+    if not values:
+        raise ValueError("점프 페널티 후보가 비어 있습니다.")
+    if values[0] < 0. or not np.isfinite(values).all():
+        raise ValueError(f"점프 페널티 후보는 0 이상의 유한한 값이어야 합니다: {values}")
+    return tuple(values)
+
+
+def half_year_start(date) -> pd.Timestamp:
+    """
+    The calendar start of the half-year a refit date belongs to: January 1st or July 1st.
+
+    The refit date itself is the first *trading* day on or after it, a few days later at
+    most, so this is the date "six months before the refit" is counted from -- which makes
+    the six months held out before a refit exactly the previous half-year.
+    """
+    ts = pd.Timestamp(date)
+    starts = [pd.Timestamp(year=ts.year + dy, month=month, day=1)
+              for dy in (-1, 0) for month in REFIT_MONTHS]
+    return max(start for start in starts if start <= ts)
+
+
+def validation_split(index, pos: int, win: int, val_months: int = DEFAULT_VAL_MONTHS) -> tuple:
+    """
+    Split the training window of a refit into the part the candidates are fitted on and the
+    last months held out to compare them.
+
+    The training window of the refit at position `pos` is ``[pos - win, pos)``. The held-out
+    part starts at the first trading day on or after the start of the refit's half-year
+    minus `val_months` -- with the default six months, the first trading day of the previous
+    half-year -- and runs up to the day before the refit. The fitting part is the rest of
+    the window, so the two never overlap and both end before the refit date.
+
+    Parameters
+    ----------
+    index : pd.Index
+        The index of the feature matrix.
+
+    pos, win : int
+        The position of the refit date in `index` and the length of its training window.
+
+    val_months : int, optional (default=6)
+        The number of months held out.
+
+    Returns
+    -------
+    (int, int)
+        The positions of the first fitting day (``pos - win``) and of the first held-out
+        day. The held-out days are ``[val_start, pos)`` and the fitting days
+        ``[fit_start, val_start)``, the latter empty when the window is shorter than the
+        held-out months.
+    """
+    val_months = int(val_months)
+    if val_months < 1:
+        raise ValueError(f"검증 구간은 1개월 이상이어야 합니다. 입력값: {val_months}")
+    fit_start = pos - win
+    target = half_year_start(index[pos]) - pd.DateOffset(months=val_months)
+    dt = pd.DatetimeIndex(pd.to_datetime(pd.Index(index)))
+    val_start = int(dt.searchsorted(target, side="left"))
+    return fit_start, min(max(val_start, fit_start), pos)
+
+
+def choose_penalty(scores: dict, base: float) -> tuple:
+    """
+    Pick the jump penalty with the best validation score.
+
+    Scores that are not finite (a failed fit, a strategy without volatility) take no part.
+    Ties are common -- every penalty large enough to hold the regime through the held-out
+    months produces the same strategy -- and are broken in favor of the candidate closest to
+    `base`, the penalty one would have used without the selection, then of the larger one.
+
+    Parameters
+    ----------
+    scores : dict
+        The validation score of every candidate, keyed by its penalty.
+
+    base : float
+        The fallback penalty, and the anchor of the tie-break.
+
+    Returns
+    -------
+    (float, str)
+        The chosen penalty, and "best", "tie" or -- when no score is finite, in which case
+        `base` is returned -- "failed".
+    """
+    valid = {float(lam): float(score) for lam, score in scores.items()
+             if score is not None and np.isfinite(score)}
+    if not valid:
+        return float(base), "failed"
+    best = max(valid.values())
+    tied = [lam for lam, score in valid.items() if np.isclose(score, best, rtol=1e-9, atol=1e-12)]
+    chosen = min(tied, key=lambda lam: (abs(lam - base), -lam))
+    return chosen, ("best" if len(tied) == 1 else "tie")
+
+
+def _fit_window(X_train: pd.DataFrame, ret_train: pd.Series, jump_penalty: float,
+                clip_mul: float, model_kwargs: dict) -> tuple:
+    """
+    Fit the clipper, the scaler and the model on one training window, the way every refit
+    does: clipping and standardization are fitted on the window itself, and the states are
+    sorted so that the one with the higher cumulative return is the bull regime (label 0).
+
+    Returns
+    -------
+    (model, DataClipperStd, StandardScalerPD, pd.DataFrame)
+        The fitted model, clipper and scaler, and the processed training features.
+    """
+    clipper, scaler = DataClipperStd(mul=clip_mul), StandardScalerPD()
+    X_train_processed = scaler.fit_transform(clipper.fit_transform(X_train))
+    model_ins = init_model(jump_penalty=jump_penalty, **model_kwargs)
+    model_ins.fit(X_train_processed, ret_train, sort_by="cumret")
+    return model_ins, clipper, scaler, X_train_processed
+
+
+def _validation_regime(X_context: pd.DataFrame, ret_fit: pd.Series, jump_penalty: float,
+                       clip_mul: float, model_kwargs: dict) -> tuple:
+    """
+    Fit one candidate penalty on the fitting part of a training window and infer the
+    held-out part online -- the unit of work of the selection, kept at module level so that
+    it can be sent to a worker process.
+
+    `X_context` is the fitting part followed by the held-out part, and `ret_fit` covers the
+    fitting part only, so its length says where the split is. The held-out days are inferred
+    exactly as the days after a refit are: with the fitting part as the lookback, and each
+    day seeing only the days before it.
+
+    Warnings are collected rather than printed: the same warning raised by every candidate
+    of every refit is noise.
+
+    Returns
+    -------
+    (pd.Series or None, str or None, list of str)
+        The regimes of the held-out days, the error that stopped the fit if any, and the
+        distinct warning messages raised.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            n_fit = len(ret_fit)
+            model_ins, clipper, scaler, _ = _fit_window(X_context.iloc[:n_fit], ret_fit,
+                                                        jump_penalty, clip_mul, model_kwargs)
+            proba = model_ins.predict_proba_online(scaler.transform(clipper.transform(X_context)))
+            regime = pd.Series(np.asarray(proba)[n_fit:].argmax(axis=1),
+                               index=X_context.index[n_fit:], name="regime")
+            error = None
+        except Exception as exc:          # one failing candidate must not end the run
+            regime, error = None, f"{type(exc).__name__}: {exc}"
+    return regime, error, list(dict.fromkeys(str(w.message) for w in caught))
+
+
+def select_jump_penalties(X: pd.DataFrame,
+                          ret_ser: pd.Series,
+                          schedule: list,
+                          penalty_grid=DEFAULT_PENALTY_GRID,
+                          base_penalty: float = 50.,
+                          scorer=None,
+                          val_months: int = DEFAULT_VAL_MONTHS,
+                          min_window: int = 500,
+                          clip_mul: float = 3.,
+                          model_kwargs: dict = None,
+                          jobs: int = 1,
+                          verbose: bool = True) -> pd.DataFrame:
+    """
+    Select the jump penalty of every refit on the last months of its own training window.
+
+    At each refit date the training window is split by `validation_split`: the last
+    `val_months` months are held out, and every candidate of `penalty_grid` is fitted on the
+    rest of the window -- clipping and standardization included -- and then infers the
+    held-out months online. `scorer` turns the regimes of the held-out months into a score,
+    by default the Sharpe ratio of the 0/1 strategy they drive, and the candidate with the
+    best score is selected (`choose_penalty`). The caller then refits the model with it on
+    the whole window, held-out months included.
+
+    Everything happens before the refit date: the held-out months end the day before it,
+    and neither the fit nor the score of a candidate sees anything later. A refit whose
+    selection would rest on too little data keeps `base_penalty`: when the fitting part is
+    shorter than `min_window` (status "short_fit"), when the held-out part has fewer than
+    `MIN_VAL_DAYS` days ("short_val"), and when no candidate could be scored ("failed").
+
+    Parameters
+    ----------
+    X : pd.DataFrame
+        The feature matrix, indexed by date.
+
+    ret_ser : pd.Series
+        The return series used to sort the states, aligned with `X`.
+
+    schedule : list
+        The `(date, position, window)` triples of the refits to select for, see
+        `refit_schedule`.
+
+    penalty_grid : iterable of float or str, optional
+        The candidates, see `parse_penalty_grid`.
+
+    base_penalty : float, optional (default=50.)
+        The penalty used where no selection is possible, and the anchor of the tie-break.
+
+    scorer : callable, optional
+        Maps the regimes of the held-out days (a `pd.Series` indexed by date) to a score,
+        higher being better. Defaults to the Sharpe ratio of the 0/1 strategy on `ret_ser`,
+        with no risk-free rate and the default delay and cost (`backtest.SharpeScorer`);
+        the pipeline passes one built on the series and settings of its own backtest.
+
+    val_months : int, optional (default=6)
+        The number of months held out at the end of every training window.
+
+    min_window : int, optional (default=500)
+        The shortest fitting part accepted.
+
+    clip_mul : float, optional (default=3.)
+        Winsorization threshold, in standard deviations of the fitting part.
+
+    model_kwargs : dict, optional
+        The options of `init_model` other than the jump penalty.
+
+    jobs : int, optional (default=1)
+        The number of worker processes the candidate fits are spread over; 0 or negative
+        means every core. The candidates of every refit are independent of each other, so
+        they are all run in one pool.
+
+    verbose : bool, optional (default=True)
+        Whether to print the selection of every refit.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per refit date: the fitting and held-out stretches (`fit_start`, `fit_end`,
+        `n_fit`, `val_start`, `val_end`, `n_val`), the selected `jump_penalty`, its `score`,
+        the `status` of the selection (`PENALTY_STATUSES`), and for every candidate its
+        score (`score_<λ>`), the share of held-out days in the last state (`bear_<λ>`) and
+        the number of regime shifts it made there (`shifts_<λ>`).
+    """
+    grid = parse_penalty_grid(penalty_grid)
+    base_penalty = float(base_penalty)
+    model_kwargs = dict(model_kwargs or {})
+    if scorer is None:
+        scorer = SharpeScorer(ret_ser, pd.Series(0., index=ret_ser.index))
+    bear_state = int(model_kwargs.get("n_components", 2)) - 1
+
+    # one task per (refit, candidate); refits too short to select on are settled right away
+    plans, tasks = [], []
+    for refit_date, pos, win in schedule:
+        fit_start, val_start = validation_split(X.index, pos, win, val_months)
+        n_fit, n_val = val_start - fit_start, pos - val_start
+        plan = {"refit_date": refit_date,
+                "fit_start": X.index[fit_start] if n_fit > 0 else None,
+                "fit_end": X.index[val_start - 1] if n_fit > 0 else None,
+                "n_fit": n_fit,
+                "val_start": X.index[val_start] if n_val > 0 else None,
+                "val_end": X.index[pos - 1] if n_val > 0 else None,
+                "n_val": n_val, "status": None, "tasks": []}
+        if n_fit < max(min_window, 1):
+            plan["status"] = "short_fit"
+        elif n_val < MIN_VAL_DAYS:
+            plan["status"] = "short_val"
+        else:
+            X_context = X.iloc[fit_start:pos]
+            ret_fit = ret_ser.iloc[fit_start:val_start]
+            for lam in grid:
+                plan["tasks"].append(len(tasks))
+                tasks.append((X_context, ret_fit, lam, clip_mul, model_kwargs))
+        plans.append(plan)
+
+    jobs = resolve_jobs(jobs)
+    if verbose and tasks:
+        print(f"점프 페널티 선택: 후보 {', '.join(f'{lam:g}' for lam in grid)} × 재추정 "
+              f"{sum(bool(plan['tasks']) for plan in plans)}회 = 적합 {len(tasks)}회"
+              f" (학습창 마지막 {val_months}개월 검증, 프로세스 {min(jobs, len(tasks))}개)")
+    executor = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 and len(tasks) > 1 else None
+    try:
+        results = (executor.map(_validation_regime, *zip(*tasks)) if executor is not None
+                   else (_validation_regime(*task) for task in tasks))
+        results = iter(results)
+        rows, messages, n_done = [], {}, 0
+        for plan in plans:
+            row = {key: plan[key] for key in ("refit_date", "fit_start", "fit_end", "n_fit",
+                                              "val_start", "val_end", "n_val")}
+            scores, errors = {}, []
+            for lam, _ in zip(grid, plan["tasks"]):
+                regime, error, caught = next(results)     # `map` yields in submission order
+                for message in caught:
+                    messages[message] = messages.get(message, 0) + 1
+                if regime is None:
+                    scores[lam] = np.nan
+                    errors.append(f"λ={lam:g}: {error}")
+                    row.update({f"bear_{lam:g}": np.nan, f"shifts_{lam:g}": np.nan})
+                    continue
+                scores[lam] = float(scorer(regime))
+                row[f"bear_{lam:g}"] = float((regime == bear_state).mean())
+                row[f"shifts_{lam:g}"] = int((regime.diff().fillna(0.) != 0.).sum())
+            if plan["status"] is None:
+                chosen, status = choose_penalty(scores, base_penalty)
+            else:
+                chosen, status = base_penalty, plan["status"]
+            row.update({"jump_penalty": chosen, "score": scores.get(chosen, np.nan),
+                        "status": status, "errors": "; ".join(errors)})
+            row.update({f"score_{lam:g}": scores.get(lam, np.nan) for lam in grid})
+            rows.append(row)
+            n_done += 1
+            if verbose:
+                head = f"  [{n_done}/{len(plans)}] {plan['refit_date']}: "
+                if plan["tasks"]:
+                    listed = " ".join(f"{lam:g}:{scores[lam]:.2f}{'*' if lam == chosen else ''}"
+                                      for lam in grid)
+                    print(head + f"검증 {row['val_start']} ~ {row['val_end']} ({row['n_val']}일), "
+                                 f"적합 {row['n_fit']}일 → λ={chosen:g} "
+                                 f"{'(동점) ' if status == 'tie' else ''}| 검증 점수 {listed}")
+                else:
+                    print(head + f"λ 선택 불가({status}: 적합 {row['n_fit']}일, 검증 {row['n_val']}일) "
+                                 f"→ λ={chosen:g}")
+    finally:
+        if executor is not None:
+            executor.shutdown()
+
+    for message, count in messages.items():
+        warnings.warn(f"λ 검증 적합 {count}회에서 경고: {message}")
+    table = pd.DataFrame(rows).set_index("refit_date")
+    fallback = table["status"].isin(["short_fit", "short_val", "failed"])
+    if fallback.any():
+        counts = table.loc[fallback, "status"].value_counts()
+        reasons = {"short_fit": f"적합 구간이 --min-window({min_window}) 미만",
+                   "short_val": f"검증 구간이 {MIN_VAL_DAYS}거래일 미만",
+                   "failed": "모든 후보 적합 실패"}
+        warnings.warn(
+            f"{len(table)}개 재추정 중 {int(fallback.sum())}개는 λ를 고르지 못해 기준값 "
+            f"{base_penalty:g}(--jump-penalty)를 썼습니다: "
+            + ", ".join(f"{reasons[status]} {n}회" for status, n in counts.items()))
+    order = (["fit_start", "fit_end", "n_fit", "val_start", "val_end", "n_val",
+              "jump_penalty", "score", "status"]
+             + [f"{kind}_{lam:g}" for kind in ("score", "bear", "shifts") for lam in grid]
+             + ["errors"])
+    table = table.reindex(columns=order)
+    # counts stay integers whether or not some refit has none to report
+    shifts = [f"shifts_{lam:g}" for lam in grid]
+    table[shifts] = table[shifts].astype("Int64")
+    return table
+
+
 @dataclass
 class RollingJMResult:
     """
@@ -444,6 +817,17 @@ class RollingJMResult:
         state centroid of that refit (the `loss_<k>` columns, indexed by the training days).
         It is the in-sample counterpart of the `loss_*` columns of `regimes`, against which
         `centroid_distances` ranks the online distances.
+
+    penalty_selection : pd.DataFrame or None
+        With a penalty grid only: the selection of every refit, see `select_jump_penalties`.
+        The penalty each refit was fitted with is in the `jump_penalty` column of `params`
+        either way.
+
+    penalty_grid : tuple
+        With a penalty grid only: the candidates the penalty was selected from.
+
+    val_months : int or None
+        With a penalty grid only: the months held out at the end of every training window.
     """
     regimes: pd.DataFrame
     params: pd.DataFrame
@@ -457,6 +841,9 @@ class RollingJMResult:
     feat_weights: pd.DataFrame = None
     pinned_features: list = field(default_factory=list)
     train_losses: dict = field(default_factory=dict)
+    penalty_selection: pd.DataFrame = None
+    penalty_grid: tuple = ()
+    val_months: int = None
 
 
 def run_rolling_jm(X: pd.DataFrame,
@@ -475,6 +862,10 @@ def run_rolling_jm(X: pd.DataFrame,
                    pin_feats=None,
                    cont: bool = True,
                    grid_size: float = DEFAULT_GRID_SIZE,
+                   penalty_grid=None,
+                   val_months: int = DEFAULT_VAL_MONTHS,
+                   penalty_scorer=None,
+                   penalty_jobs: int = 1,
                    verbose: bool = True) -> RollingJMResult:
     """
     Re-estimate a jump model every six months and infer the regimes online in between.
@@ -483,6 +874,12 @@ def run_rolling_jm(X: pd.DataFrame,
     date, so that no future information enters the parameters. The fitted parameters then
     generate the online regime inference from the refit date up to (but excluding) the next
     one. Clipping and standardization are refitted on each training window as well.
+
+    With `penalty_grid`, the jump penalty is selected at every refit rather than fixed: the
+    last `val_months` months of the training window are held out, every candidate is fitted
+    on the rest and scored on the held-out months by `penalty_scorer`, and the model is then
+    fitted on the whole window with the winner (`select_jump_penalties`). `jump_penalty`
+    becomes the fallback of the refits too short to select on, and the anchor of ties.
 
     Parameters
     ----------
@@ -552,6 +949,22 @@ def run_rolling_jm(X: pd.DataFrame,
         the reported probabilities. A finer mesh costs the square of the number of grid
         points in the online inference, see `resolve_grid_size`.
 
+    penalty_grid : iterable of float or str, optional
+        The jump penalty candidates to select from at every refit, e.g. ``(10, 25, 50)`` or
+        ``"10,25,50"``. None (the default) keeps `jump_penalty` fixed.
+
+    val_months : int, optional (default=6)
+        With `penalty_grid`: the months held out at the end of every training window, see
+        `validation_split`.
+
+    penalty_scorer : callable, optional
+        With `penalty_grid`: maps the regimes of the held-out days to a score, higher being
+        better. Defaults to the Sharpe ratio of the 0/1 strategy on `ret_ser`, see
+        `select_jump_penalties`.
+
+    penalty_jobs : int, optional (default=1)
+        With `penalty_grid`: the worker processes the candidate fits are spread over.
+
     verbose : bool, optional (default=True)
         Whether to print the progress of the re-estimations.
 
@@ -560,7 +973,8 @@ def run_rolling_jm(X: pd.DataFrame,
     RollingJMResult
         The online inferred regimes, the estimated parameters of every refit, the in-sample
         regimes of the last training window, and -- for the sparse model -- the feature
-        weights of every re-estimation.
+        weights of every re-estimation. With `penalty_grid`, the `regimes` carry the penalty
+        in force each day (`jump_penalty`) and `penalty_selection` the selection table.
     """
     if not isinstance(X, pd.DataFrame):
         raise TypeError("X는 pandas DataFrame이어야 합니다.")
@@ -610,6 +1024,19 @@ def run_rolling_jm(X: pd.DataFrame,
             f"{len(schedule)}개 재추정 시점 중 {len(short)}개가 데이터 부족으로 학습창이 축소되었습니다 "
             f"(가장 짧은 창: {min(w for _, w in short)}거래일, 목표: {window}거래일).")
 
+    model_kwargs = dict(model=model, n_components=n_components, n_init=n_init,
+                        random_state=random_state, max_feats=max_feats, n_features=X.shape[1],
+                        pin_mask=pin_mask, cont=cont, grid_size=grid_size)
+    selection, grid = None, ()
+    if penalty_grid is not None:
+        grid = parse_penalty_grid(penalty_grid)
+        # every candidate of every refit, on the training window short of its last months
+        selection = select_jump_penalties(X, ret_ser, schedule, penalty_grid=grid,
+                                          base_penalty=jump_penalty, scorer=penalty_scorer,
+                                          val_months=val_months, min_window=min_window,
+                                          clip_mul=clip_mul, model_kwargs=model_kwargs,
+                                          jobs=penalty_jobs, verbose=verbose)
+
     proba_cols = [f"proba_{i}" for i in range(n_components)]
     loss_cols = [f"loss_{k}" for k in range(n_components)]
     regime_parts, param_rows, weight_rows, train_losses = [], [], {}, {}
@@ -620,16 +1047,13 @@ def run_rolling_jm(X: pd.DataFrame,
         train_slice = slice(pos - win, pos)
         X_train = X.iloc[train_slice]
         ret_train = ret_ser.iloc[train_slice]
+        # the selected penalty is refitted on the whole window, the held-out months included
+        lam = (float(selection.at[refit_date, "jump_penalty"]) if selection is not None
+               else float(jump_penalty))
 
         # clipping and standardization are refitted on the current training window only
-        clipper, scaler = DataClipperStd(mul=clip_mul), StandardScalerPD()
-        X_train_processed = scaler.fit_transform(clipper.fit_transform(X_train))
-
-        model_ins = init_model(model, n_components=n_components, jump_penalty=jump_penalty,
-                               n_init=n_init, random_state=random_state, max_feats=max_feats,
-                               n_features=X.shape[1], pin_mask=pin_mask,
-                               cont=cont, grid_size=grid_size)
-        model_ins.fit(X_train_processed, ret_train, sort_by="cumret")
+        model_ins, clipper, scaler, X_train_processed = _fit_window(X_train, ret_train, lam,
+                                                                    clip_mul, model_kwargs)
 
         # online inference from this refit date until the next one
         seg_end = schedule[i + 1][1] if i + 1 < len(schedule) else n_obs
@@ -648,6 +1072,8 @@ def run_rolling_jm(X: pd.DataFrame,
         for k in range(n_components):
             seg[f"loss_{k}"] = losses[win:, k]
         seg["refit_date"] = refit_date
+        if selection is not None:       # the penalty in force varies by refit only then
+            seg["jump_penalty"] = lam
         train_losses[refit_date] = pd.DataFrame(losses[:win], index=X_train.index,
                                                 columns=loss_cols)
         regime_parts.append(seg)
@@ -678,6 +1104,7 @@ def run_rolling_jm(X: pd.DataFrame,
                 "train_start": X_train.index[0],
                 "train_end": X_train.index[-1],
                 "n_train": win,
+                "jump_penalty": lam,
                 "state": k,
                 "regime": state_name(k, n_components),
                 "freq": float((labels_train == k).mean()),
@@ -699,6 +1126,8 @@ def run_rolling_jm(X: pd.DataFrame,
                 selected = f", 선택된 피처 {len(kept)}/{len(weights)}"
                 if pinned:
                     selected += f" (고정 {len(pinned)})"
+            if selection is not None:
+                selected += f", λ={lam:g}"
             print(f"[{i + 1}/{len(schedule)}] refit {refit_date}: "
                   f"학습창 {X_train.index[0]} ~ {X_train.index[-1]} ({win}일), "
                   f"온라인 추론 {seg.index[0]} ~ {seg.index[-1]} ({len(seg)}일), "
@@ -721,4 +1150,7 @@ def run_rolling_jm(X: pd.DataFrame,
                            grid_size=grid_size,
                            feat_weights=feat_weights,
                            pinned_features=pinned,
-                           train_losses=train_losses)
+                           train_losses=train_losses,
+                           penalty_selection=selection,
+                           penalty_grid=grid,
+                           val_months=int(val_months) if selection is not None else None)

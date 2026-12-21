@@ -17,9 +17,9 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from backtest import (build_weights, delay_robustness_table, performance_by_period,
-                      performance_table, resolve_backtest_basis, resolve_cash_limits, resolve_cost_bps,
-                      run_0_1_strategy)
+from backtest import (SharpeScorer, build_weights, delay_robustness_table, performance_by_period,
+                      performance_metrics, performance_table, resolve_backtest_basis,
+                      resolve_cash_limits, resolve_cost_bps, run_0_1_strategy)
 from data_io import (attach_benchmark, load_benchmark_series, load_market_data,
                      relative_return, resolve_signal_return)
 from features import (EXAMPLE_HLS, EXTRA_DD_HLS, EXTRA_WINDOWS, FEATURE_SETS, apply_transform,
@@ -31,13 +31,14 @@ from hmm_benchmark import smooth_states
 from regime_episodes import (align_paths, compare_episode_paths, episode_metrics,
                              extract_episodes, length_scenarios, normalized_path,
                              rank_similar_episodes, resolve_target_episode, select_episodes)
-from rolling import (DEFAULT_GRID_SIZE, centroid_distances, init_model, refit_schedule,
+from rolling import (DEFAULT_GRID_SIZE, MIN_VAL_DAYS, centroid_distances, choose_penalty,
+                     half_year_start, init_model, parse_penalty_grid, refit_schedule,
                      resolve_grid_size, resolve_max_feats, run_rolling_jm, semiannual_anchors,
-                     state_losses)
+                     state_losses, validation_split)
 from feature_search import (build_groups, deflated_sharpe, grid_candidates,
                             period_metrics, split_periods, stepwise_candidates, walk_forward)
 from run_pipeline import (load_data_with_extras, market_columns, prepare_inputs,
-                          run_feature_search, run_inference)
+                          run_feature_search, run_inference, run_pipeline)
 from sparse_pin import PinnedSparseJumpModel, solve_lasso_pinned
 from weights import (CUSTOM_TYPE, GROUPINGS, NO_HORIZON, feature_group_map, feature_group_name,
                      feature_horizon, feature_type_name, group_feature_weights,
@@ -1726,6 +1727,210 @@ def test_run_feature_search_by_horizon():
         row = results.loc[results["removed_horizons"] == "10 60"].iloc[0]
         assert row["features"] == "sortino_20"
         assert row["cli"] == "--feature-set paper --remove-horizon 10 --remove-horizon 60"
+
+
+############################################
+## 점프 페널티 선택
+############################################
+
+def test_validation_split_holds_out_the_previous_half_year():
+    """The last six months of a training window are the half-year before the refit, nothing later."""
+    assert half_year_start("2021-01-04") == pd.Timestamp("2021-01-01")
+    assert half_year_start("2021-02-10") == pd.Timestamp("2021-01-01")     # a late first trading day
+    assert half_year_start("2021-07-01") == pd.Timestamp("2021-07-01")
+    assert half_year_start("2021-12-31") == pd.Timestamp("2021-07-01")
+
+    index = pd.Index(pd.bdate_range("2015-01-01", periods=1400).date)
+    schedule = refit_schedule(index, window=600, min_window=250)
+    anchors = [date for date, _ in semiannual_anchors(index)]
+    for refit_date, pos, win in schedule:
+        fit_start, val_start = validation_split(index, pos, win)
+        assert fit_start == pos - win
+        # held out: from the first trading day of the previous half-year to the day before the refit
+        assert index[val_start] == anchors[anchors.index(refit_date) - 1]
+        assert index[pos - 1] < refit_date
+        assert 120 <= pos - val_start <= 135
+        # twelve months reach one half-year further back, as far as the window allows
+        _, val_start_12 = validation_split(index, pos, win, val_months=12)
+        k = anchors.index(refit_date)
+        year_before = index.get_loc(anchors[k - 2]) if k >= 2 else 0      # before the data: its start
+        assert val_start_12 == max(fit_start, year_before)
+    # a window shorter than the held-out months leaves nothing to fit on
+    _, pos, _ = schedule[-1]
+    fit_start, val_start = validation_split(index, pos, 100)
+    assert val_start == fit_start == pos - 100
+    try:
+        validation_split(index, pos, 600, val_months=0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an empty held-out period was accepted")
+
+
+def test_choose_penalty_and_grid():
+    assert parse_penalty_grid("50, 10,10,25") == (10., 25., 50.)
+    assert parse_penalty_grid([100, 5]) == (5., 100.)
+    for bad in ("", "10,-5", "10,abc"):
+        try:
+            parse_penalty_grid(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"bad grid accepted: {bad!r}")
+
+    assert choose_penalty({5.: .1, 10.: .3, 25.: .2}, base=50.) == (10., "best")
+    # a tie goes to the candidate closest to the base penalty, then to the larger one
+    flat = {5.: .3, 10.: .3, 25.: .3, 50.: .3}
+    assert choose_penalty(flat, base=20.) == (25., "tie")
+    assert choose_penalty(flat, base=17.5) == (25., "tie")
+    assert choose_penalty(flat, base=50.) == (50., "tie")
+    assert choose_penalty({5.: .3, 10.: .3, 25.: .1}, base=50.) == (10., "tie")
+    # a candidate without a score takes no part; without any, the base penalty is kept
+    assert choose_penalty({5.: np.nan, 10.: -1.}, base=50.) == (10., "best")
+    assert choose_penalty({5.: np.nan, 10.: np.nan}, base=50.) == (50., "failed")
+
+
+def test_penalty_selection_refits_the_winner_on_the_whole_window():
+    """Each candidate is a refit at the start of the held-out half; the winner is refitted on all of it."""
+    X, ret = _toy_features(n=1400)
+    grid = (5., 10., 50.)
+    shared = dict(model="jm", window=600, min_window=250, n_init=2, verbose=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = run_rolling_jm(X, ret, jump_penalty=10., penalty_grid=grid, **shared)
+    table = result.penalty_selection
+    assert result.penalty_grid == grid and result.val_months == 6
+    assert list(table.index) == [date for date, _, _ in result.schedule]
+    assert set(table["status"]) <= {"best", "tie", "short_fit", "short_val", "failed"}
+    # the first refit's window is too short to give up six months; it keeps the base penalty
+    assert table["status"].iloc[0] == "short_fit" and table["jump_penalty"].iloc[0] == 10.
+    assert table["n_fit"].iloc[0] < 250
+    selected = table[table["status"].isin(["best", "tie"])]
+    assert len(selected) == len(table) - 1
+    assert (selected["n_val"] >= MIN_VAL_DAYS).all()
+    for refit_date, row in selected.iterrows():
+        scores = {lam: row[f"score_{lam:g}"] for lam in grid}
+        assert (row["jump_penalty"], row["status"]) == choose_penalty(scores, base=10.)
+        assert row["score"] == scores[row["jump_penalty"]]
+        assert row["val_end"] < refit_date and row["fit_end"] < row["val_start"]
+        assert row["n_fit"] + row["n_val"] == dict((d, w) for d, _, w in result.schedule)[refit_date]
+
+    # the penalty of every refit is reported with its parameters and on each day it governs
+    per_refit = result.params.drop_duplicates("refit_date").set_index("refit_date")["jump_penalty"]
+    assert (per_refit == table["jump_penalty"]).all()
+    assert (result.regimes["jump_penalty"]
+            == result.regimes["refit_date"].map(table["jump_penalty"])).all()
+
+    # a candidate's validation is exactly a refit at the start of the held-out half, fitted on
+    # the window short of it, inferring the held-out half online -- and its score is the Sharpe
+    # ratio of the 0/1 strategy over those days
+    refit_date = selected.index[-1]
+    pos = X.index.get_loc(refit_date)
+    row = selected.loc[refit_date]
+    for lam in grid:
+        window_only = X.iloc[pos - row["n_fit"] - row["n_val"]:pos]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            held_out = run_rolling_jm(window_only, ret.reindex(window_only.index), jump_penalty=lam,
+                                      last_refit_only=True,
+                                      **dict(shared, window=int(row["n_fit"])))
+        regime = held_out.regimes["regime"]
+        assert regime.index[0] == row["val_start"] and regime.index[-1] == row["val_end"]
+        expected = SharpeScorer(ret, pd.Series(0., index=ret.index))(regime)
+        assert np.isclose(row[f"score_{lam:g}"], expected), lam
+        assert np.isclose(row[f"bear_{lam:g}"], float((regime == 1).mean()))
+
+    # and the winner is refitted on the whole window: each refit's segment is exactly the one
+    # a run with that penalty fixed produces
+    for lam in sorted(set(table["jump_penalty"])):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fixed = run_rolling_jm(X, ret, jump_penalty=lam, **shared)
+        assert "jump_penalty" not in fixed.regimes and fixed.penalty_selection is None
+        assert (fixed.params["jump_penalty"] == lam).all()
+        for refit_date in table.index[table["jump_penalty"] == lam]:
+            days = result.regimes["refit_date"] == refit_date
+            for col in ("regime", "proba_0", "proba_1", "loss_0", "loss_1"):
+                assert np.allclose(result.regimes.loc[days, col], fixed.regimes.loc[days, col]), \
+                    (lam, refit_date, col)
+
+
+def test_penalty_selection_does_not_look_ahead():
+    """A refit's penalty depends on the days before it only, so a shorter history or a single
+    refit selects it the same way -- in one process or several."""
+    X, ret = _toy_features(n=1400)
+    shared = dict(model="jm", jump_penalty=10., penalty_grid=(5., 10., 50.), window=600,
+                  min_window=250, n_init=2, verbose=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        full = run_rolling_jm(X, ret, **shared)
+        # the history cut a few days after the fifth refit: the returns after it are gone
+        cut = X.index.get_loc(full.schedule[4][0]) + 5
+        short = run_rolling_jm(X.iloc[:cut], ret.iloc[:cut], **shared)
+        last = run_rolling_jm(X, ret, last_refit_only=True, **shared)
+        parallel = run_rolling_jm(X, ret, penalty_jobs=2, **shared)
+
+    assert len(short.schedule) == 5
+    pd.testing.assert_frame_equal(short.penalty_selection, full.penalty_selection.iloc[:5])
+    # the inference mode's single refit selects what the full walk selected at its last refit
+    pd.testing.assert_frame_equal(last.penalty_selection, full.penalty_selection.iloc[-1:])
+    common = last.regimes.index
+    assert np.allclose(last.regimes["regime"], full.regimes.loc[common, "regime"])
+    pd.testing.assert_frame_equal(parallel.penalty_selection, full.penalty_selection)
+    pd.testing.assert_frame_equal(parallel.regimes, full.regimes)
+
+
+def test_pipeline_and_inference_select_the_same_penalty():
+    """Both run modes score the candidates on the backtest's own strategy and agree on the last refit."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = _write_sample_input(folder)
+        options = dict(feature_set="paper", jump_penalty=50., window=500, min_window=250,
+                       warmup=60, n_init=2, plot=False, verbose=False, select_penalty=True,
+                       penalty_grid="10,50,100", penalty_jobs=1, cost_bps=20.)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            backtest = run_pipeline(path, outdir=os.path.join(folder, "bt"), robustness=False,
+                                    episodes=False, **options)
+            inference = run_inference(path, outdir=os.path.join(folder, "inf"), **options)
+        table = backtest["penalty_selection"]
+        assert table is not None and set(table["jump_penalty"]) <= {10., 50., 100.}
+        assert os.path.join(folder, "bt", "penalty_selection.csv") in backtest["written"]
+        saved = pd.read_csv(os.path.join(folder, "bt", "refit_params.csv"), index_col=0)
+        assert "jump_penalty" in saved.columns
+        regimes = pd.read_csv(os.path.join(folder, "bt", "regimes.csv"), index_col=0)
+        assert regimes["jump_penalty"].notna().all()
+
+        # the score is the Sharpe ratio of the backtest's strategy -- its delay and costs
+        # included -- over the held-out months
+        data, X = backtest["data"], backtest["X"]
+        row = table[table["status"].isin(["best", "tie"])].iloc[-1]
+        pos = X.index.get_loc(row.name)
+        window_only = X.iloc[pos - row["n_fit"] - row["n_val"]:pos]
+        held_out = run_rolling_jm(window_only, data.signal_ret.reindex(window_only.index),
+                                  jump_penalty=row["jump_penalty"], window=int(row["n_fit"]),
+                                  min_window=250, n_init=2, last_refit_only=True, verbose=False)
+        strategy = run_0_1_strategy(held_out.regimes["regime"], data["ret"], data["rf"],
+                                    delay=1, cost_bps=20.)
+        sharpe = performance_metrics(strategy["jm"], strategy["rf"])["Sharpe"]
+        assert np.isclose(row["score"], sharpe), (row["score"], sharpe)
+
+        summary = inference["summary"]
+        assert summary["jump_penalty"] == table["jump_penalty"].iloc[-1]
+        assert summary["penalty_status"] == table["status"].iloc[-1]
+        assert summary["val_end"] < summary["refit_date"]
+        pd.testing.assert_frame_equal(inference["penalty_selection"], table.iloc[-1:])
+        common = inference["regimes"].index
+        assert (inference["regimes"]["regime"] == backtest["result"].regimes.loc[common, "regime"]).all()
+        names = [os.path.basename(p) for p in inference["written"]]
+        assert "inference_penalty_selection.csv" in names
+
+        # without the option nothing changes but the penalty column of the parameters
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plain = run_inference(path, outdir=os.path.join(folder, "plain"),
+                                  **dict(options, select_penalty=False))
+        assert plain["penalty_selection"] is None and plain["summary"]["jump_penalty"] == 50.
+        assert "jump_penalty" not in plain["regimes"] and "penalty_status" not in plain["summary"]
 
 
 def main() -> int:

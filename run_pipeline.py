@@ -9,6 +9,10 @@ that half-year alone -- the answer to "what regime are we in now" without the ba
 `--search`, which runs every feature option through the backtest and reports the one with the
 best Sharpe ratio, chosen in sample and checked out of sample.
 
+`--select-penalty` changes how every refit of the first two modes is fitted: the jump penalty
+is chosen on the last six months of the training window, held out of the fit, and the model
+is then refitted with it on the whole window.
+
 Example
 -------
     python run_pipeline.py --input my_index.xlsx --outdir out
@@ -17,6 +21,7 @@ Example
     python run_pipeline.py --input my_index.xlsx --inference
     python run_pipeline.py --input sector.xlsx --relative-benchmark kospi.xlsx  # 코스피 차감 섹터 신호
     python run_pipeline.py --input my_index.xlsx --search          # 최적 변수 옵션 탐색 + OOS 검증
+    python run_pipeline.py --input my_index.xlsx --select-penalty  # 재추정마다 λ를 직전 6개월로 선택
 
 Run `python run_pipeline.py --help` for the full list of options.
 """
@@ -32,9 +37,9 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from backtest import (BACKTEST_RETURNS, DEFAULT_COST_BPS, DEFAULT_MAX_CASH, DEFAULT_MIN_CASH,
-                      build_weights, delay_robustness_table, format_performance_table,
-                      performance_by_period, performance_table, regime_summary,
-                      resolve_backtest_basis,
+                      SharpeScorer, build_weights, delay_robustness_table,
+                      format_performance_table, performance_by_period, performance_table,
+                      regime_summary, resolve_backtest_basis,
                       resolve_cash_limits, resolve_cost_bps, run_0_1_strategy)
 from data_io import (REL_METHODS, RF_UNITS, SIGNAL_RETURNS, TRADING_DAYS, attach_benchmark,
                      join_extra_table, load_benchmark_series, load_extra_table,
@@ -46,7 +51,8 @@ from regime_episodes import (ALIGN_CRITERIA, DEFAULT_HORIZON, DEFAULT_MAX_LAG,
                              compare_episode_paths, episode_metrics, extract_episodes,
                              length_scenarios, rank_similar_episodes, resolve_target_episode,
                              select_episodes)
-from rolling import DEFAULT_GRID_SIZE, MODELS, centroid_distances, run_rolling_jm, state_name
+from rolling import (DEFAULT_GRID_SIZE, DEFAULT_PENALTY_GRID, DEFAULT_VAL_MONTHS, MODELS,
+                     centroid_distances, parse_penalty_grid, run_rolling_jm, state_name)
 from weights import GROUPINGS, group_feature_weights, weight_group_summary
 
 
@@ -129,7 +135,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "커스텀 변수 전체를 뜻하는 custom, 전체를 뜻하는 all, 개별 피처 이름"
                             "(예: sortino_60), 또는 커스텀 변수 지정(예: VIX:ewm:20)을 받습니다. "
                             "여러 번 지정할 수 있습니다")
-    group.add_argument("--jump-penalty", type=float, default=50., help="점프 페널티 lambda")
+    group.add_argument("--jump-penalty", type=float, default=50.,
+                       help="점프 페널티 lambda. --select-penalty 에서는 검증 점수가 같을 때 가장 가까운 후보를 "
+                            "고르는 기준값이자, λ를 고를 수 없는 재추정에 쓰는 대체값")
     group.add_argument("--window", type=int, default=3000, help="학습창 길이 (거래일)")
     group.add_argument("--min-window", type=int, default=500,
                        help="허용하는 최소 학습창 길이. 데이터가 부족하면 이 길이까지 자동 축소")
@@ -143,6 +151,20 @@ def build_parser() -> argparse.ArgumentParser:
                             "(regimes.csv의 proba_* 열이 0/1 원핫이 됨)")
     group.add_argument("--grid-size", type=float, default=DEFAULT_GRID_SIZE,
                        help="연속형 모델의 확률 격자 간격 (출력 확률의 해상도)")
+
+    group = parser.add_argument_group("점프 페널티 선택")
+    group.add_argument("--select-penalty", action="store_true",
+                       help="재추정마다 점프 페널티를 고릅니다. 학습창의 마지막 --penalty-val-months 개월을 "
+                            "빼고 --penalty-grid 의 후보마다 적합해 빼 둔 구간을 온라인 추론하고, 그 구간의 "
+                            "0/1 전략 Sharpe(거래 지연·비용·현금 한도·--backtest-ret 동일 적용)가 가장 높은 λ로 "
+                            "빼 둔 구간까지 포함한 학습창 전체를 다시 적합합니다. 백테스트와 --inference 에 적용")
+    group.add_argument("--penalty-grid", default=",".join(f"{lam:g}" for lam in DEFAULT_PENALTY_GRID),
+                       help="--select-penalty 의 λ 후보 (쉼표로 구분)")
+    group.add_argument("--penalty-val-months", type=int, default=DEFAULT_VAL_MONTHS,
+                       help="--select-penalty 에서 학습창 끝에서 빼 두고 λ를 비교할 기간(개월). "
+                            "6이면 직전 반기 전체")
+    group.add_argument("--penalty-jobs", type=int, default=-1,
+                       help="--select-penalty 의 후보 적합을 나눌 병렬 프로세스 수 (0 이하: CPU 코어 수만큼)")
 
     group = parser.add_argument_group("HMM 벤치마크 (hmmlearn 필요)")
     group.add_argument("--hmm", action="store_true", help="2-state 가우시안 HMM 벤치마크를 함께 실행")
@@ -179,7 +201,8 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--inference", action="store_true",
                        help="추론 전용 모드. 과거 롤링·백테스트를 건너뛰고, 현재 반기 직전 "
                             "--window 거래일로 한 번만 적합해 현재 반기의 레짐만 추론합니다. "
-                            "거래비용·로버스트니스·HMM·국면 분석 옵션은 이 모드에서 쓰이지 않습니다")
+                            "로버스트니스·HMM·국면 분석 옵션은 이 모드에서 쓰이지 않고, 거래비용과 "
+                            "--backtest-ret 은 --select-penalty 의 검증 전략에만 쓰입니다")
     group.add_argument("--search", action="store_true",
                        help="변수 옵션 탐색 모드. 피처 세트 × --log-dd × 시리즈 제거 조합을 모두 백테스트해 "
                             "Sharpe가 가장 높은 조합을 찾고, 과최적화를 막기 위해 IS 구간에서만 고른 뒤 "
@@ -322,6 +345,61 @@ def parse_delays(delays) -> tuple:
     if not out:
         raise ValueError("거래 지연 목록이 비어 있습니다.")
     return tuple(out)
+
+
+def penalty_fit_kwargs(select_penalty: bool,
+                       penalty_grid,
+                       penalty_val_months: int,
+                       penalty_jobs: int,
+                       bt_ret: pd.Series,
+                       bt_rf: pd.Series,
+                       trading_days: int = TRADING_DAYS,
+                       strategy_kwargs: dict = None) -> dict:
+    """
+    The options of `rolling.run_rolling_jm` that switch on the per-refit selection of the
+    jump penalty, or none at all when `select_penalty` is off.
+
+    The candidates are scored on the held-out months by the Sharpe ratio of the same 0/1
+    strategy the backtest runs -- on the same position (`bt_ret`, `bt_rf`) and with the same
+    delay, costs and cash limits (`strategy_kwargs`) -- so the penalty is selected on the
+    criterion the backtest reports. The backtest and the inference mode build it the same
+    way, which keeps the penalty of a refit identical across the two.
+    """
+    if not select_penalty:
+        return {}
+    return {"penalty_grid": parse_penalty_grid(penalty_grid),
+            "val_months": int(penalty_val_months),
+            "penalty_scorer": SharpeScorer(bt_ret, bt_rf, trading_days=trading_days,
+                                           **(strategy_kwargs or {})),
+            "penalty_jobs": penalty_jobs}
+
+
+def describe_penalty_selection(result) -> list:
+    """The console lines that summarize the penalty selection of a rolling fit."""
+    table = result.penalty_selection
+    if table is None:
+        return []
+    grid = result.penalty_grid
+    counts = table["jump_penalty"].value_counts()
+    status = table["status"].value_counts()
+    n_fallback = int(sum(status.get(key, 0) for key in ("short_fit", "short_val", "failed")))
+    lines = [f"점프 페널티 선택 (학습창 마지막 {result.val_months}개월 검증, 후보 "
+             f"{'/'.join(f'{lam:g}' for lam in grid)}):",
+             "  λ별 선택 횟수: " + ", ".join(f"{lam:g} → {int(n)}회" for lam, n in counts.sort_index().items())]
+    notes = []
+    if status.get("tie", 0):
+        notes.append(f"동점이라 --jump-penalty 에 가까운 쪽을 고른 재추정 {int(status['tie'])}회")
+    if n_fallback:
+        notes.append(f"고를 수 없어 --jump-penalty 를 쓴 재추정 {n_fallback}회")
+    if notes:
+        lines.append("  (" + ", ".join(notes) + ")")
+    last_date, last = table.index[-1], table.iloc[-1]
+    if last["status"] in ("best", "tie"):
+        lines.append(f"  최근 재추정 {last_date}: λ={last['jump_penalty']:g} "
+                     f"(검증 {last['val_start']} ~ {last['val_end']}, Sharpe {last['score']:.2f})")
+    else:
+        lines.append(f"  최근 재추정 {last_date}: λ={last['jump_penalty']:g} (선택 불가: {last['status']})")
+    return lines
 
 
 def load_data_with_extras(input_path: str,
@@ -693,7 +771,15 @@ def run_inference(input_path: str,
                   random_state: int = 0,
                   cont: bool = True,
                   grid_size: float = DEFAULT_GRID_SIZE,
+                  select_penalty: bool = False,
+                  penalty_grid=DEFAULT_PENALTY_GRID,
+                  penalty_val_months: int = DEFAULT_VAL_MONTHS,
+                  penalty_jobs: int = -1,
+                  backtest_ret: str = "asset",
                   delay: int = 1,
+                  cost_bps: float = DEFAULT_COST_BPS,
+                  buy_cost_bps: float = None,
+                  sell_cost_bps: float = None,
                   min_cash: float = DEFAULT_MIN_CASH,
                   max_cash: float = DEFAULT_MAX_CASH,
                   weight_group: str = "type",
@@ -743,16 +829,24 @@ def run_inference(input_path: str,
         Folder the results are written to. Every file is prefixed `inference_`, so an
         inference run and a backtest run can share a folder without overwriting each other.
 
+    `select_penalty` selects the jump penalty of the single refit exactly as `run_pipeline`
+    selects that of its last one -- on the last `penalty_val_months` months of the training
+    window, by the Sharpe ratio of the 0/1 strategy over them -- which is the one use this
+    mode has for `backtest_ret` and the transaction costs: they define that strategy. Given
+    the same options, the two runs therefore fit the current half-year with the same penalty
+    and infer the same regimes.
+
     Other parameters mirror the command line options; see `build_parser`. The ones that only
-    make sense for a backtest -- the transaction costs, the robustness delays, the HMM
-    benchmark, the episode analysis -- have no counterpart here.
+    make sense for a backtest -- the robustness delays, the HMM benchmark, the episode
+    analysis -- have no counterpart here.
 
     Returns
     -------
     dict
         `data`, `X`, `result` (the single-refit `RollingJMResult`), `regimes` (the inferred
-        half with its prices and recommended weight), `summary` (the headline table),
-        `weight_groups` and `written`.
+        half with its prices and recommended weight), `summary` (the headline table, with
+        the jump penalty the half was fitted with), `weight_groups`, `penalty_selection`
+        and `written`.
     """
     os.makedirs(outdir, exist_ok=True)
     data, X, pinned = prepare_inputs(
@@ -767,12 +861,24 @@ def run_inference(input_path: str,
         model=model, pin_features=pin_features,
         cont=cont, grid_size=grid_size, verbose=verbose)
 
+    # the strategy the penalty is selected on is the backtest's, so the basis and the costs
+    # are only needed -- and only checked -- when there is a selection to make
+    penalty_kwargs = {}
+    if select_penalty:
+        bt_ret, bt_rf, _ = resolve_backtest_basis(data, backtest_ret)
+        cost_kwargs = {"cost_bps": cost_bps, "buy_cost_bps": buy_cost_bps,
+                       "sell_cost_bps": sell_cost_bps, "min_cash": min_cash, "max_cash": max_cash}
+        penalty_kwargs = penalty_fit_kwargs(select_penalty, penalty_grid, penalty_val_months,
+                                            penalty_jobs, bt_ret, bt_rf, trading_days=trading_days,
+                                            strategy_kwargs=dict(delay=delay, **cost_kwargs))
+
     # one fit, on the window preceding the current half-year, then that half-year online
     result = run_rolling_jm(X, data.signal_ret, jump_penalty=jump_penalty, window=window,
                             min_window=min_window, last_refit_only=True,
                             n_components=n_components, clip_mul=clip_mul, n_init=n_init,
                             random_state=random_state, model=model, max_feats=max_feats,
-                            pin_feats=pinned, cont=cont, grid_size=grid_size, verbose=verbose)
+                            pin_feats=pinned, cont=cont, grid_size=grid_size, verbose=verbose,
+                            **penalty_kwargs)
 
     regimes = result.regimes
     if centroid_distance:
@@ -805,7 +911,16 @@ def run_inference(input_path: str,
         "bear_share": float((regimes["regime"] == bear_state).mean()),
         "weight": float(regimes.loc[asof, "weight"]),
         "close": float(regimes.loc[asof, "close"]),
+        "jump_penalty": float(result.params["jump_penalty"].iloc[0]),
     }, name="inference")
+    if result.penalty_selection is not None:
+        chosen = result.penalty_selection.iloc[-1]
+        summary = pd.concat([summary, pd.Series({
+            "penalty_status": chosen["status"],
+            "val_start": chosen["val_start"],
+            "val_end": chosen["val_end"],
+            "val_score": chosen["score"],
+        })]).rename("inference")
 
     weight_shares = None
     if result.feat_weights is not None:
@@ -815,6 +930,8 @@ def run_inference(input_path: str,
     outputs = [("inference_regimes.csv", regimes),
                ("inference_refit_params.csv", result.params.set_index("refit_date")),
                ("inference_summary.csv", summary.to_frame())]
+    if result.penalty_selection is not None:
+        outputs.append(("inference_penalty_selection.csv", result.penalty_selection))
     if result.feat_weights is not None:
         outputs.append(("inference_feat_weights.csv", result.feat_weights))
     if weight_shares is not None:
@@ -835,12 +952,24 @@ def run_inference(input_path: str,
         written.append(plot_inference(
             regimes, os.path.join(outdir, "inference_regimes.png"), bear_state=bear_state,
             title=f"{result.model.upper()} regimes of the current half-year "
-                  f"(fitted on {train_len} days to {summary['train_end']})"))
+                  f"(fitted on {train_len} days to {summary['train_end']}, "
+                  f"lambda={summary['jump_penalty']:g})"))
 
     if verbose:
         print("\n" + "=" * 72)
         print(f"추론 모드 — 현재 반기만 (재추정 {refit_date})")
         print(f"학습창: {train_start} ~ {summary['train_end']} ({train_len}거래일)")
+        if result.penalty_selection is None:
+            print(f"점프 페널티: λ={summary['jump_penalty']:g} (고정)")
+        elif summary["penalty_status"] in ("best", "tie"):
+            print(f"점프 페널티: λ={summary['jump_penalty']:g} — 학습창 마지막 {result.val_months}개월"
+                  f"({summary['val_start']} ~ {summary['val_end']})을 빼고 후보 "
+                  f"{'/'.join(f'{lam:g}' for lam in result.penalty_grid)} 중 검증 Sharpe "
+                  f"{summary['val_score']:.2f}로 선택한 뒤 학습창 전체로 다시 적합"
+                  f"{' (동점 → --jump-penalty 에 가장 가까운 값)' if summary['penalty_status'] == 'tie' else ''}")
+        else:
+            print(f"점프 페널티: λ={summary['jump_penalty']:g} — 선택 불가({summary['penalty_status']})라 "
+                  f"--jump-penalty 사용")
         print(f"추론 구간: {summary['inference_start']} ~ {asof} "
               f"({summary['n_inference']}거래일, bear 비중 {summary['bear_share']:.1%})")
         print("-" * 72)
@@ -859,7 +988,8 @@ def run_inference(input_path: str,
             print(f"  {path}")
 
     return {"data": data, "X": X, "result": result, "regimes": regimes, "summary": summary,
-            "weight_groups": weight_shares, "written": written}
+            "weight_groups": weight_shares, "penalty_selection": result.penalty_selection,
+            "written": written}
 
 
 def run_pipeline(input_path: str,
@@ -902,6 +1032,10 @@ def run_pipeline(input_path: str,
                  refit_start=None,
                  cont: bool = True,
                  grid_size: float = DEFAULT_GRID_SIZE,
+                 select_penalty: bool = False,
+                 penalty_grid=DEFAULT_PENALTY_GRID,
+                 penalty_val_months: int = DEFAULT_VAL_MONTHS,
+                 penalty_jobs: int = -1,
                  hmm: bool = False,
                  hmm_window: int = None,
                  hmm_refit_every: int = 21,
@@ -962,6 +1096,13 @@ def run_pipeline(input_path: str,
     one per calendar year (`backtest.performance_by_period`), and `excel` also writes every
     table into one workbook, `results.xlsx`, one sheet per csv.
 
+    `select_penalty` selects the jump penalty at every refit instead of holding it at
+    `jump_penalty`: the last `penalty_val_months` months of the training window are held
+    out, every candidate of `penalty_grid` is fitted on the rest and scored by the Sharpe
+    ratio of this backtest's 0/1 strategy over the held-out months, and the winner is
+    refitted on the whole window (`rolling.select_jump_penalties`). The selection of every
+    refit is written to `penalty_selection.csv`.
+
     Two descriptive analyses run on top of that. With the sparse model, `weight_group` splits
     the feature weights of every re-estimation across kinds of variable, so that a feature set
     of a few dozen columns still reads as an answer to "what is separating the regimes right
@@ -986,7 +1127,8 @@ def run_pipeline(input_path: str,
         The intermediate objects: `data`, `X` (features), `result` (RollingJMResult),
         `strategy`, `performance` (the whole period), `performance_periods` (the whole period
         and every calendar year, as written to `performance.csv`), `summary`, optionally
-        `hmm_result`, `hmm_strategy` and `robustness`, and the list of written files.
+        `hmm_result`, `hmm_strategy`, `robustness` and `penalty_selection`, and the list of
+        written files.
     """
     os.makedirs(outdir, exist_ok=True)
     # fail fast on bad limits, and keep the resolved values for the log line and the plot title
@@ -1012,12 +1154,17 @@ def run_pipeline(input_path: str,
     # typo should not cost the whole rolling fit before it is reported
     bt_ret, bt_rf, basis_name = resolve_backtest_basis(data, backtest_ret)
 
-    # 3) semiannual refits on a rolling window + online inference in between
+    # 3) semiannual refits on a rolling window + online inference in between; with
+    #    `select_penalty` every refit first picks its jump penalty on the last months of its
+    #    window, scored by the strategy this backtest runs
+    penalty_kwargs = penalty_fit_kwargs(select_penalty, penalty_grid, penalty_val_months,
+                                        penalty_jobs, bt_ret, bt_rf, trading_days=trading_days,
+                                        strategy_kwargs=dict(delay=delay, **cost_kwargs))
     result = run_rolling_jm(X, data.signal_ret, jump_penalty=jump_penalty, window=window,
                             min_window=min_window, n_components=n_components, clip_mul=clip_mul,
                             n_init=n_init, random_state=random_state, start_date=refit_start,
                             model=model, max_feats=max_feats, pin_feats=pinned,
-                            cont=cont, grid_size=grid_size, verbose=verbose)
+                            cont=cont, grid_size=grid_size, verbose=verbose, **penalty_kwargs)
 
     # 4) 0/1 strategy backtest on the online inferred signal, on whichever position the run
     #    is scoring: the asset itself, or the asset against the benchmark that was subtracted
@@ -1111,6 +1258,8 @@ def run_pipeline(input_path: str,
         outputs += [("hmm_regimes.csv", hmm_result.regimes),
                     ("hmm_refit_params.csv", hmm_result.params.set_index("refit_date")),
                     ("hmm_strategy.csv", hmm_strategy)]
+    if result.penalty_selection is not None:
+        outputs.append(("penalty_selection.csv", result.penalty_selection))
     if result.feat_weights is not None:
         outputs.append(("feat_weights.csv", result.feat_weights))
     if weight_shares is not None:
@@ -1135,9 +1284,10 @@ def run_pipeline(input_path: str,
         written.append(write_excel(os.path.join(outdir, "results.xlsx"), outputs))
 
     if plot:
-        from plotting import (plot_episode_lengths, plot_feat_weights, plot_refit_params,
-                              plot_regimes_and_cumret, plot_similar_episode_paths,
-                              plot_weight_groups, plot_weights, setup_font)
+        from plotting import (plot_episode_lengths, plot_feat_weights, plot_penalty_selection,
+                              plot_refit_params, plot_regimes_and_cumret,
+                              plot_similar_episode_paths, plot_weight_groups, plot_weights,
+                              setup_font)
         if plot_font:
             setup_font(plot_font)
         name = result.model.upper()
@@ -1146,7 +1296,10 @@ def run_pipeline(input_path: str,
                      else f"cost={buy_bps:g}/{sell_bps:g}bp buy/sell")
         weight_text = ("" if (bear_weight, bull_weight) == (0., 1.)
                        else f", weight {bear_weight:.0%}-{bull_weight:.0%}")
-        title = (f"{name} 0/1 strategy (lambda={jump_penalty:g}, window={result.window}, "
+        lambda_text = (f"lambda={jump_penalty:g}" if result.penalty_selection is None
+                       else f"lambda selected per refit from "
+                            f"{'/'.join(f'{lam:g}' for lam in result.penalty_grid)}")
+        title = (f"{name} 0/1 strategy ({lambda_text}, window={result.window}, "
                  f"delay={delay}, {cost_text}{weight_text})")
         extra_curves = {"HMM 0/1 strategy": hmm_strategy["jm"]} if hmm_strategy is not None else None
         written.append(plot_regimes_and_cumret(strategy, os.path.join(outdir, "regimes_cumret.png"),
@@ -1156,6 +1309,11 @@ def run_pipeline(input_path: str,
                                          os.path.join(outdir, "refit_params.png"),
                                          title=f"Estimated centroids by regime from the rolling {name} fit"))
         written.append(plot_weights(strategy, os.path.join(outdir, "weights.png")))
+        if result.penalty_selection is not None:
+            written.append(plot_penalty_selection(
+                result.penalty_selection, os.path.join(outdir, "penalty_selection.png"),
+                title=f"{name} jump penalty selected on the last {result.val_months} months "
+                      f"of every training window"))
         if result.feat_weights is not None:
             written.append(plot_feat_weights(result.feat_weights,
                                              os.path.join(outdir, "feat_weights.png"),
@@ -1183,6 +1341,8 @@ def run_pipeline(input_path: str,
         print(f"위험자산 비중: bull {bull_weight:.0%} / bear {bear_weight:.0%} "
               f"(현금 {min_cash:.0%}~{max_cash:.0%}), "
               f"거래비용: 매수 {buy_bps:g}bp / 매도 {sell_bps:g}bp")
+        for line in describe_penalty_selection(result):
+            print(line)
         if result.feat_weights is not None:
             mean_weights = result.feat_weights.mean().sort_values(ascending=False)
             kept = (result.feat_weights > 0).mean()
@@ -1253,6 +1413,7 @@ def run_pipeline(input_path: str,
             "summary": summary, "hmm_result": hmm_result,
             "hmm_strategy": hmm_strategy, "hmm_summary": hmm_summary,
             "robustness": robustness_table, "weight_groups": weight_shares,
+            "penalty_selection": result.penalty_selection,
             "episodes": episode_result, "written": written}
 
 
@@ -1483,6 +1644,9 @@ def main(argv=None) -> int:
     if args.search and args.inference:
         raise SystemExit("--search 와 --inference 는 함께 쓸 수 없습니다.")
     if args.search:
+        if args.select_penalty:
+            warnings.warn("--select-penalty 는 --search 에서 쓰이지 않습니다. 탐색은 피처 옵션만 바꾸고 "
+                          "λ는 --jump-penalty 로 고정합니다.")
         run_feature_search(input_path=args.input, outdir=args.outdir, sheet=args.sheet,
                            date_col=args.date_col, close_col=args.close_col, rf_col=args.rf_col,
                            rf_unit=args.rf_unit, trading_days=args.trading_days,
@@ -1519,9 +1683,10 @@ def main(argv=None) -> int:
     if args.inference:
         if args.hmm:
             warnings.warn("--hmm 은 백테스트 벤치마크라 --inference 모드에서는 무시합니다.")
-        if args.backtest_ret != "asset":
+        if args.backtest_ret != "asset" and not args.select_penalty:
             warnings.warn("--backtest-ret 은 백테스트 옵션이라 --inference 모드에서는 무시합니다. "
-                          "국면 자체는 --signal-ret 이 정합니다.")
+                          "국면 자체는 --signal-ret 이 정합니다(--select-penalty 를 주면 λ를 고르는 "
+                          "검증 전략에 쓰입니다).")
         run_inference(input_path=args.input, outdir=args.outdir, sheet=args.sheet,
                       date_col=args.date_col, close_col=args.close_col, rf_col=args.rf_col,
                       rf_unit=args.rf_unit, trading_days=args.trading_days,
@@ -1541,7 +1706,12 @@ def main(argv=None) -> int:
                       n_components=args.n_components, clip_mul=args.clip_mul,
                       n_init=args.n_init, random_state=args.random_state,
                       cont=not args.no_cont, grid_size=args.grid_size,
-                      delay=args.delay, min_cash=args.min_cash, max_cash=args.max_cash,
+                      select_penalty=args.select_penalty, penalty_grid=args.penalty_grid,
+                      penalty_val_months=args.penalty_val_months,
+                      penalty_jobs=args.penalty_jobs, backtest_ret=args.backtest_ret,
+                      delay=args.delay, cost_bps=args.cost_bps,
+                      buy_cost_bps=args.buy_cost_bps, sell_cost_bps=args.sell_cost_bps,
+                      min_cash=args.min_cash, max_cash=args.max_cash,
                       weight_group=args.weight_group,
                       plot=not args.no_plot, plot_font=args.plot_font,
                       save_features=args.save_features,
@@ -1566,6 +1736,8 @@ def main(argv=None) -> int:
                  n_components=args.n_components, clip_mul=args.clip_mul, n_init=args.n_init,
                  cont=not args.no_cont, grid_size=args.grid_size,
                  random_state=args.random_state, refit_start=args.refit_start,
+                 select_penalty=args.select_penalty, penalty_grid=args.penalty_grid,
+                 penalty_val_months=args.penalty_val_months, penalty_jobs=args.penalty_jobs,
                  hmm=args.hmm, hmm_window=args.hmm_window, hmm_refit_every=args.hmm_refit_every,
                  hmm_smooth_k=args.hmm_smooth_k, hmm_n_init=args.hmm_n_init,
                  hmm_covariance_type=args.hmm_covariance_type, hmm_simple_ret=args.hmm_simple_ret,
