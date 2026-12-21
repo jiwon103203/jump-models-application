@@ -9,7 +9,7 @@ csv/엑셀 파일 하나(날짜·종가·무위험금리)를 넣으면 논문 [S
 5. **변수 유형별 가중 비중**(sjm)과 **bear 국면 분석 · 유사 국면 탐색 · 국면 종료 시나리오**
 6. 선택적으로 **HMM 벤치마크(논문 §3.3)** 와 성과 비교
 
-까지 수행하고 결과 csv와 그림을 저장합니다. 과거를 다시 걷지 않고 **지금 국면만** 알고 싶다면 `--inference`로 현재 반기 하나만 추론할 수 있습니다(3-11). 지수 전체가 아니라 **섹터 지수**의 고유 국면을 보고 싶다면 `--relative-benchmark`로 코스피를 차감하세요(3-12). 피처 세트·`--log-dd`·시리즈 제거 조합 중 **Sharpe가 가장 좋은 변수 옵션**을 찾으려면 `--search`로 전부 돌려 보고 **OOS 구간에서 검증**할 수 있습니다(3-13).
+까지 수행하고 결과 csv와 그림을 저장합니다. 과거를 다시 걷지 않고 **지금 국면만** 알고 싶다면 `--inference`로 현재 반기 하나만 추론할 수 있습니다(3-11). 지수 전체가 아니라 **섹터 지수**의 고유 국면을 보고 싶다면 `--relative-benchmark`로 코스피를 차감하세요(3-12). 피처 세트·`--log-dd`·시리즈 제거 조합 중 **Sharpe가 가장 좋은 변수 옵션**을 찾으려면 `--search`로 전부 돌려 보고 **OOS 구간에서 검증**할 수 있습니다(3-13). 점프 페널티 λ를 고정하지 않고 **재추정마다 학습창의 마지막 6개월을 떼어 λ를 고른 뒤, 그 λ로 6개월을 포함한 학습창 전체를 다시 적합**하려면 `--select-penalty`를 쓰세요(3-15).
 
 ---
 
@@ -93,7 +93,11 @@ res["performance_periods"] # 전체 기간 + 연도별 성과표 (performance.cs
 | `--grid-size` | 0.05 | 연속형 모델의 확률 격자 간격. 출력 확률의 해상도이자 계산량을 정합니다 (3-8 참고) |
 | `--max-feats` | 피처 수의 절반 | `sjm` 전용. 남길 유효 피처 개수 κ² |
 | `--pin-feature` | 없음 | `sjm` 전용. 재추정마다 **항상 남길 피처**. 피처 세트 이름·`custom`·`all`·개별 피처 이름·커스텀 변수 지정을 받고, 여러 번 지정 가능 (3-6 참고) |
-| `--jump-penalty` | 50.0 | 점프 페널티 λ. 클수록 레짐이 덜 바뀝니다(논문 Table 3) |
+| `--jump-penalty` | 50.0 | 점프 페널티 λ. 클수록 레짐이 덜 바뀝니다(논문 Table 3). `--select-penalty`에서는 동점일 때의 기준값이자 λ를 고를 수 없는 재추정의 대체값 |
+| `--select-penalty` | 꺼짐 | **재추정마다 λ 선택**. 학습창의 마지막 `--penalty-val-months`개월을 빼고 후보마다 적합해 그 구간의 0/1 전략 Sharpe가 가장 높은 λ를 고르고, 그 λ로 학습창 전체를 다시 적합 (3-15 참고) |
+| `--penalty-grid` | `5,10,25,50,75,100` | `--select-penalty`의 λ 후보 |
+| `--penalty-val-months` | 6 | `--select-penalty`에서 학습창 끝에서 떼어 두고 λ를 비교할 기간(개월). 6이면 직전 반기 |
+| `--penalty-jobs` | -1(전 코어) | `--select-penalty`의 후보 적합을 나눌 병렬 프로세스 수 |
 | `--window` | 3000 | 학습창 길이(거래일). 논문 기준 약 12년 |
 | `--min-window` | 500 | 허용 최소 학습창. 데이터가 부족한 초기 재추정은 이 길이까지 자동 축소되고 경고를 출력 |
 | `--refit-start` | 없음 | 이 날짜 이후의 재추정 시점만 사용(학습창이 짧은 초기 구간을 버리고 싶을 때) |
@@ -530,12 +534,13 @@ python run_pipeline.py --input 내데이터.xlsx --feature-set extra --model sjm
 | `inference_summary.csv` | 한 눈에 보는 요약: 기준일, 재추정일, 학습창 구간·길이, 추론 구간, 현재 레짐과 확률, 현재 국면 지속일수와 시작일, 반기 내 bear 비중, 권장 비중, 종가 |
 | `inference_refit_params.csv` | 그 한 번의 재추정에 대한 레짐별 파라미터 (일반 `refit_params.csv`와 같은 형식) |
 | `inference_feat_weights.csv` · `inference_weight_groups.csv` | `--model sjm` 사용 시 그 재추정의 피처 가중과 유형별 비중 (3-9) |
+| `inference_penalty_selection.csv` | `--select-penalty` 사용 시 그 재추정의 λ 선택표. 요약표에도 쓴 λ(`jump_penalty`)와 검증 구간·점수가 들어갑니다 (3-15) |
 | `inference_regimes.png` | 반기 종가 + bear 구간 음영, 아래에 P(bear) 패널. 기준일은 점으로 표시 |
 | `inference_results.xlsx` | `--excel` 사용 시 위 csv 표들을 시트별로 모은 엑셀 파일 (3-14) |
 
 알아둘 점은 다음과 같습니다.
 
-- **백테스트 전용 옵션은 쓰이지 않습니다.** 거래비용(`--cost-bps` 계열), `--delays`/`--no-robustness`, `--hmm`, `--backtest-ret`, 국면 분석(`--episode-*`·`--similar-*`), `--refit-start`는 이 모드에 대응물이 없습니다. `--hmm`과 `--backtest-ret`을 주면 무시한다고 경고합니다. `--delay`와 `--min-cash`/`--max-cash`는 **권장 비중을 계산할 때만** 쓰입니다.
+- **백테스트 전용 옵션은 쓰이지 않습니다.** 거래비용(`--cost-bps` 계열), `--delays`/`--no-robustness`, `--hmm`, `--backtest-ret`, 국면 분석(`--episode-*`·`--similar-*`), `--refit-start`는 이 모드에 대응물이 없습니다. `--hmm`과 `--backtest-ret`을 주면 무시한다고 경고합니다. `--delay`와 `--min-cash`/`--max-cash`는 **권장 비중을 계산할 때만** 쓰입니다. 예외는 `--select-penalty`로, 이때는 거래비용·`--backtest-ret`·`--delay`·현금 한도가 λ를 고르는 검증 전략에 쓰입니다(3-15).
 - **권장 비중은 성과가 아니라 신호를 다시 쓴 것입니다.** 레짐을 현금 한도로 매핑하고 거래 지연을 반영한 값이라, 0/1 전략이 지금 들고 있을 포지션과 같습니다. 백테스트를 돌리지 않았으므로 이 모드에는 성과표가 없습니다.
 - **데이터가 짧으면 실패합니다.** 최근 반기 앵커 앞에 `--min-window`(기본 500)거래일이 없으면 재추정 시점을 만들 수 없다는 오류가 납니다. 백테스트와 같은 조건입니다.
 - **반기가 막 시작했으면 추론 구간이 며칠뿐입니다.** 예컨대 7월 3일에 돌리면 1~2거래일이고, 그래도 동작합니다. 다만 `--jump-penalty`가 상태 전환을 억제하므로 반기 초반의 신호는 학습창 끝의 상태에 끌리는 경향이 있습니다.
@@ -745,6 +750,81 @@ python run_pipeline.py --input 내데이터.xlsx --inference --centroid-distance
 
 **엑셀 출력(`--excel`)** 은 csv를 대신하지 않고 **추가로** 씁니다. 그 실행이 저장한 csv 표마다 같은 이름(확장자 제외, 최대 31자)의 시트를 하나씩 만들어 한 파일에 모읍니다. 따라서 `--centroid-distance`를 함께 주면 `regimes` 시트에도 `dist_*`·`dist_*_pct` 열이 들어가고, `performance` 시트에는 연도별 성과가 들어갑니다. `openpyxl`이 필요합니다(2절 설치 명령에 포함). `--search` 모드에는 적용되지 않습니다.
 
+### 3-15. 점프 페널티 선택 (`--select-penalty`)
+
+기본값에서는 점프 페널티 λ가 `--jump-penalty` 하나로 **모든 재추정에 고정**됩니다. `--select-penalty`를 주면 **재추정마다 λ를 새로 고릅니다.** 고르는 데 쓰는 데이터는 그 재추정의 **학습창 안**에만 있어서, 재추정일 이후의 정보는 전혀 쓰지 않습니다.
+
+재추정일 `t`의 학습창이 `[t − window, t)`일 때:
+
+1. **학습창의 마지막 6개월을 떼어 둡니다.** 떼어 둔 구간(검증 구간)은 직전 반기 — 직전 반기 첫 거래일부터 `t` 전일까지 — 이고, 나머지 `[t − window, 직전 반기 시작)`이 적합 구간입니다.
+2. **`--penalty-grid`의 λ 후보마다** 적합 구간으로 모델을 적합하고(클리핑·표준화도 적합 구간에서 다시 적합), 검증 구간을 **온라인 추론**합니다. 실제 재추정과 똑같이 적합 구간이 lookback이 되고, 검증 구간의 각 날은 그날까지의 데이터만 봅니다.
+3. 검증 구간의 레짐으로 **백테스트와 같은 0/1 전략**(같은 `--delay`·거래비용·현금 한도·`--backtest-ret`)을 돌려 **Sharpe가 가장 높은 λ**를 고릅니다.
+4. 고른 λ로 **검증 6개월까지 포함한 학습창 전체** `[t − window, t)`를 다시 적합하고, 다음 재추정까지 온라인 추론합니다. 이 단계는 λ만 다를 뿐 기본 실행의 재추정과 같습니다.
+
+```
+                    학습창 [t − window, t)                            재추정일 t
+|------------------------ 적합 구간 ------------------------|--- 검증 6개월 ---|
+ 1~2) λ 후보마다 적합 구간으로 적합 ──────────────────────▶ 검증 구간 온라인 추론
+                                                    3) 검증 구간 0/1 전략 Sharpe 비교
+ 4) 고른 λ로 [적합 구간 + 검증 6개월] 전체를 다시 적합 ──────────────────────────────▶ 온라인 추론(다음 재추정까지)
+```
+
+```bash
+# 기본 후보 5,10,25,50,75,100 중에서 재추정마다 선택
+python run_pipeline.py --input 내데이터.xlsx --select-penalty
+
+# 후보와 검증 기간을 직접 지정 (12개월 = 직전 두 반기로 검증)
+python run_pipeline.py --input 내데이터.xlsx --select-penalty --penalty-grid 10,25,50,100 --penalty-val-months 12
+
+# 추론 모드도 같은 방식 — 같은 옵션이면 백테스트의 마지막 재추정과 같은 λ가 나옵니다
+python run_pipeline.py --input 내데이터.xlsx --select-penalty --inference
+```
+
+파이썬에서는 `run_rolling_jm`에 후보를 넘기면 됩니다. 이때 기본 점수는 신호 수익률(`ret`)로 돌린 0/1 전략의 Sharpe이고, `penalty_scorer`로 바꿀 수 있습니다.
+
+```python
+from rolling import run_rolling_jm
+
+res = run_rolling_jm(X, ret, jump_penalty=50., penalty_grid=(10, 25, 50, 100), val_months=6)
+res.penalty_selection        # 재추정별 선택표 (penalty_selection.csv 와 같은 내용)
+res.params["jump_penalty"]   # 재추정마다 실제로 쓴 λ
+```
+
+실행 화면에는 재추정마다 검증 구간과 후보별 검증 Sharpe가 나오고, 고른 값에 `*`가 붙습니다(아래 숫자는 합성 데이터 예시).
+
+```
+점프 페널티 선택: 후보 5, 10, 25, 50, 75, 100 × 재추정 14회 = 적합 84회 (학습창 마지막 6개월 검증, 프로세스 4개)
+  [1/15] 2020-07-01: λ 선택 불가(short_fit: 적합 461일, 검증 130일) → λ=50
+  [2/15] 2021-01-01: 검증 2020-07-01 ~ 2020-12-31 (132일), 적합 591일 → λ=100 | 검증 점수 5:0.92 10:1.07 25:0.66 50:1.37 75:1.07 100:1.73*
+  [3/15] 2021-07-01: 검증 2021-01-01 ~ 2021-06-30 (129일), 적합 621일 → λ=75 (동점) | 검증 점수 5:-1.19 10:-1.39 25:-1.12 50:-0.88 75:-0.57* 100:-0.57
+```
+
+| 파일 | 내용 |
+|---|---|
+| `penalty_selection.csv` | 재추정별 한 행: 적합 구간(`fit_start`·`fit_end`·`n_fit`), 검증 구간(`val_start`·`val_end`·`n_val`), 고른 λ(`jump_penalty`)와 그 검증 Sharpe(`score`), 선택 상태(`status`), 후보별 검증 Sharpe(`score_<λ>`)·검증 구간 bear 비중(`bear_<λ>`)·검증 구간 레짐 전환 횟수(`shifts_<λ>`), 적합 오류(`errors`) |
+| `penalty_selection.png` | 위: 재추정별로 고른 λ / 아래: 후보 × 재추정 검증 Sharpe 히트맵(고른 칸에 동그라미) |
+| `refit_params.csv` | `jump_penalty` 열 — 그 재추정에 실제로 쓴 λ (선택을 켜지 않아도 항상 기록) |
+| `regimes.csv` | `jump_penalty` 열 — 그날에 적용된 재추정의 λ (선택을 켰을 때만) |
+| `inference_penalty_selection.csv` | 추론 모드에서 그 한 번의 재추정에 대한 같은 표. `inference_summary.csv`에도 `jump_penalty`·`penalty_status`·`val_start`·`val_end`·`val_score`가 들어갑니다 |
+
+`status`는 다음 중 하나입니다.
+
+| `status` | 의미 | 쓴 λ |
+|---|---|---|
+| `best` | 검증 Sharpe가 가장 높은 후보가 하나 | 그 후보 |
+| `tie` | 최고 점수가 여러 후보에서 같음. λ가 충분히 커서 검증 구간 동안 한 번도 전환하지 않은 후보들은 전략이 같아 점수도 같습니다 | 동점 중 `--jump-penalty`에 가장 가까운 값(거리가 같으면 큰 값) |
+| `short_fit` | 6개월을 떼고 남은 적합 구간이 `--min-window`보다 짧음 (학습창이 축소된 초기 재추정) | `--jump-penalty` |
+| `short_val` | 검증 구간이 20거래일 미만 (데이터 공백 등) | `--jump-penalty` |
+| `failed` | 모든 후보의 적합이 실패 | `--jump-penalty` |
+
+- **떼어 둔 6개월은 버리지 않습니다.** λ를 고르는 동안만 학습에서 빠지고, 최종 모델은 그 6개월을 포함한 학습창 전체로 적합합니다. 그래서 최종 모델의 학습창 길이(`n_train`)는 선택을 켜지 않았을 때와 같습니다.
+- **`--jump-penalty`의 역할이 바뀝니다.** 고정값이 아니라 동점일 때의 기준점이자, 고를 수 없는 재추정의 대체값입니다.
+- **선택 기준은 백테스트의 전략 그 자체입니다.** `--delay`·`--cost-bps` 계열·`--min-cash`/`--max-cash`·`--backtest-ret`이 검증 전략에도 똑같이 적용됩니다. 그래서 추론 모드에서도 `--select-penalty`를 주면 이 옵션들이 λ 선택에 쓰입니다(백테스트와 같은 값을 주세요). `--delays` 로버스트니스 표는 `--delay`로 고른 λ의 레짐을 다른 지연으로 다시 평가한 것입니다.
+- **계산량이 (후보 수 + 1)배가 됩니다.** 후보 6개면 재추정마다 적합이 7번입니다. 후보 적합은 서로 독립이라 `--penalty-jobs`(기본: CPU 코어 수만큼)로 병렬 처리하며, 병렬로 돌려도 결과는 같습니다.
+- **6개월 Sharpe는 잡음이 큽니다.** 검증 구간이 약 126거래일이라 후보 간 차이가 우연일 수 있고, λ가 반기마다 크게 오갈 수 있습니다. `penalty_selection.png`의 히트맵에서 선택이 근소한 차이였는지 확인하고, 필요하면 `--penalty-val-months 12`로 검증 기간을 늘리거나 후보를 줄이세요.
+- **논문 §3.4.3과의 차이**: 논문은 매월, 8년 검증창으로 시계열 교차검증을 합니다. 여기서는 재추정(반기)마다 학습창 끝의 `--penalty-val-months`개월로 고르는 단순화된 방식입니다.
+- `--search`에서는 쓰이지 않습니다(λ는 `--jump-penalty`로 고정되고 경고를 출력). HMM 벤치마크에도 영향이 없습니다.
+
 ## 4. 출력물 (`--outdir`)
 
 아래는 기본(백테스트) 실행의 산출물입니다. `--inference`는 `inference_` 접두사(3-11), `--search`는 `search_` 접두사(3-13)가 붙은 별도 파일을 냅니다.
@@ -752,7 +832,9 @@ python run_pipeline.py --input 내데이터.xlsx --inference --centroid-distance
 | 파일 | 내용 |
 |---|---|
 | `regimes.csv` | 날짜별 온라인 추론 레짐(0=bull, 1=bear), 레짐 확률(`proba_0`·`proba_1`), 상태별 손실(`loss_0`·`loss_1`), 사용된 재추정 시점, `--centroid-distance` 사용 시 레짐 중심까지의 거리(`dist_bull`·`dist_bear`)와 그 학습창 내 백분위(`dist_bull_pct`·`dist_bear_pct`, 3-14), 종가·수익률·무위험금리·초과수익률(벤치마크를 주면 `bench_close`·`bench_ret`·`rel_ret`도 함께), 전략 비중과 전략 수익률. 기본(연속형)에서는 `proba_*`가 `--grid-size` 간격의 확률값이고, `--no-cont`를 주면 0/1 원핫입니다 (3-8 참고) |
-| `refit_params.csv` | 재추정 시점 × 레짐별 학습창 구간, 학습창 내 비중·연율 수익률·연율 변동성, 자기전이확률, **원래 피처 단위로 되돌린 군집 중심** |
+| `refit_params.csv` | 재추정 시점 × 레짐별 학습창 구간, 그 재추정에 쓴 점프 페널티(`jump_penalty`), 학습창 내 비중·연율 수익률·연율 변동성, 자기전이확률, **원래 피처 단위로 되돌린 군집 중심** |
+| `penalty_selection.csv` | `--select-penalty` 사용 시 재추정별 λ 선택표: 적합·검증 구간, 고른 λ와 선택 상태, 후보별 검증 Sharpe·bear 비중·전환 횟수 (3-15). 이때 `regimes.csv`에도 그날 적용된 λ(`jump_penalty`) 열이 붙습니다 |
+| `penalty_selection.png` | 재추정별로 고른 λ + 후보 × 재추정 검증 Sharpe 히트맵 |
 | `strategy.csv` | 일별 비중·매수량(`bought`)·매도량(`sold`)·총 거래량(`traded`)·거래비용(`cost`)·무위험금리·매수보유 수익률·전략 수익률 |
 | `performance.csv` | 매수보유 vs JM 0/1 전략 성과(CAGR, 변동성, Sharpe, MDD, Calmar, ES 5%, Turnover, Leverage, 연율 거래비용 `Cost`, 거래일 수 `Days`). 전체 기간(`period = all`) 아래에 **연도별 성과**가 이어집니다 (3-14) |
 | `results.xlsx` | `--excel` 사용 시 위 csv 표들을 시트별로 모은 엑셀 파일 (3-14) |
@@ -800,6 +882,7 @@ python run_pipeline.py --input 내데이터.xlsx --inference --centroid-distance
 | (논문 밖) 날짜별 레짐 중심까지의 거리 | `rolling.state_losses` → `rolling.centroid_distances` |
 | (논문 밖) 연도별 성과표 | `backtest.yearly_performance_table` → `backtest.performance_by_period` |
 | (논문 밖) 현재 반기만 추론하는 실행 모드 | `rolling.run_rolling_jm(last_refit_only=True)` → `run_pipeline.run_inference` |
+| §3.4.3 λ 선택(Sharpe 최대화)의 단순화 — 재추정마다 학습창 마지막 6개월로 선택 후 전체 재적합 | `rolling.validation_split`·`rolling.select_jump_penalties` → `rolling.run_rolling_jm(penalty_grid=...)`, 점수는 `backtest.SharpeScorer` |
 | (논문 밖) 변수 옵션 탐색 + IS/OOS 검증·워크포워드·Deflated Sharpe | `feature_search.run_search` → `run_pipeline.run_feature_search` |
 | (논문 밖) 유사 국면 탐색과 국면 종료 시점 | `regime_episodes.rank_similar_episodes`·`compare_episode_paths`·`length_scenarios` |
 
@@ -810,7 +893,7 @@ python run_pipeline.py --input 내데이터.xlsx --inference --centroid-distance
 - **첫 영업일 기준**: 재추정 시점은 데이터에 실제로 존재하는 거래일 중 1월 1일·7월 1일 **이후 첫 거래일**입니다. 데이터 공백으로 45일 이상 떨어진 경우와 데이터의 첫 행은 제외합니다.
 - **데이터가 짧을 때**: `--window`를 채우지 못하는 초기 재추정은 가용한 최대 길이(단, `--min-window` 이상)로 자동 축소하고 경고합니다. 학습창이 짧으면 군집이 불안정하므로, 초기 구간을 성과 평가에서 빼려면 `--refit-start`를 쓰세요.
 - **연속형 모델이 기본**: `regimes.csv`에 레짐 확률을 남기기 위해 기본값을 연속형 JM(CJM)으로 두었습니다. 논문 수치를 재현할 때는 `--no-cont`로 이산 모델을 쓰세요(3-8 참고). 어느 쪽이든 `regime` 열은 확률이 가장 큰 상태이고, 확률이 정확히 반씩 갈리는 날은 낮은 번호(bull) 쪽으로 배정됩니다.
-- **λ 선택**: 논문 §3.4.3의 시계열 교차검증(매월, 8년 검증창, Sharpe 최대화)은 구현하지 않았습니다. `--jump-penalty`로 고정값을 주며, 논문의 대표값은 50.0입니다. HMM의 median filter 길이 `k`도 같은 이유로 고정값(기본 6)입니다.
+- **λ 선택**: 기본은 `--jump-penalty` 고정값이며 논문의 대표값은 50.0입니다. `--select-penalty`를 주면 재추정마다 학습창의 마지막 6개월(`--penalty-val-months`)을 떼어 후보별 0/1 전략 Sharpe로 λ를 고른 뒤 학습창 전체로 다시 적합합니다(3-15). 논문 §3.4.3의 시계열 교차검증(매월, 8년 검증창)을 그대로 구현한 것은 아니고, 반기 재추정 주기에 맞춘 단순화입니다. HMM의 median filter 길이 `k`는 고정값(기본 6)입니다.
 - **HMM 재추정 주기**: 논문은 3000일 창을 매일 재적합하지만 EM 적합 1회가 약 0.8초라 30년 데이터에서 몇 시간이 걸립니다. 기본값은 21거래일(월 1회)이고 `--hmm-refit-every 1`로 논문과 동일하게 맞출 수 있습니다. 상태 디코딩(Viterbi)은 재추정 주기와 무관하게 매일 수행됩니다.
 - **HMM 비교 구간**: HMM은 JM의 첫 온라인 추론일부터 시작하도록 맞춰 두 모델의 평가 구간이 같습니다. 다만 HMM은 워밍업으로 버린 수익률까지 학습에 쓸 수 있어 같은 시점에서 학습창이 더 길 수 있습니다(JM 피처는 `--warmup`만큼 늦게 시작).
 - **지연 로버스트니스 표**: 모든 모델이 공통으로 덮는 기간으로 잘라 비교하며, 매수보유는 거래가 없어 지연과 무관하므로 한 열로만 표시합니다.

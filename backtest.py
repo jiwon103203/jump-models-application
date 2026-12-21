@@ -331,6 +331,49 @@ def performance_metrics(ret: pd.Series,
     return metrics
 
 
+class SharpeScorer:
+    """
+    Score a regime sequence by the Sharpe ratio of the 0/1 strategy it drives.
+
+    This is the criterion the jump penalty is selected on (`rolling.select_jump_penalties`):
+    the regimes inferred over a validation stretch are traded exactly as the backtest trades
+    them -- same delay, same costs, same cash limits, same position -- and the candidate
+    whose strategy earns the best Sharpe ratio over that stretch wins, as in the time-series
+    cross-validation of Section 3.4.3 of the article.
+
+    The strategy covers the days of the regime series given and nothing else, so it starts
+    from the bull weight for the first `delay + 1` days (`build_weights`), whatever the
+    candidate. That stretch is common to every candidate and cannot change their order.
+
+    It is a class rather than a closure so that it can be sent to a worker process.
+
+    Parameters
+    ----------
+    ret_ser, rf_ser : pd.Series
+        The returns the strategy trades and the risk-free rate, covering at least the days
+        to be scored (see `resolve_backtest_basis`).
+
+    trading_days : int, optional (default=252)
+        Trading days per year used for annualization.
+
+    **strategy_kwargs
+        Passed through to `run_0_1_strategy`: `delay`, `cost_bps`, `buy_cost_bps`,
+        `sell_cost_bps`, `min_cash`, `max_cash`.
+    """
+
+    def __init__(self, ret_ser: pd.Series, rf_ser: pd.Series,
+                 trading_days: int = TRADING_DAYS, **strategy_kwargs):
+        self.ret_ser, self.rf_ser = ret_ser, rf_ser
+        self.trading_days = trading_days
+        self.strategy_kwargs = strategy_kwargs
+
+    def __call__(self, regime_ser: pd.Series) -> float:
+        strategy = run_0_1_strategy(regime_ser, self.ret_ser, self.rf_ser, bull_state=0,
+                                    **self.strategy_kwargs)
+        return performance_metrics(strategy["jm"], strategy["rf"],
+                                   trading_days=self.trading_days)["Sharpe"]
+
+
 def performance_table(strategy_df: pd.DataFrame,
                      trading_days: int = TRADING_DAYS,
                      others: dict = None,

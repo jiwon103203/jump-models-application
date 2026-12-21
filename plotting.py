@@ -476,6 +476,90 @@ def plot_similar_episode_paths(comparison: dict,
     return _save(fig, filepath)
 
 
+def plot_penalty_selection(selection: pd.DataFrame,
+                           filepath: str,
+                           title: str = "Jump penalty selected at every refit",
+                           figsize=(16, 6.5)) -> str:
+    """
+    Plot the jump penalty selected at every refit, over the validation score of every
+    candidate that decided it.
+
+    The upper panel is the penalty each refit was fitted with, held until the next refit;
+    refits that could not select (too little data) and kept the fallback penalty are marked
+    with hollow grey dots. The lower panel is the score of every candidate over the held-out
+    months of each refit -- the Sharpe ratio of the 0/1 strategy by default -- with the
+    selected one circled, so that a choice made on a near tie reads differently from one
+    made on a clear margin.
+
+    Parameters
+    ----------
+    selection : pd.DataFrame
+        The table of `rolling.select_jump_penalties`, indexed by refit date.
+
+    filepath : str
+        Where to save the figure.
+
+    title : str, optional
+        The figure title.
+
+    figsize : tuple, optional
+        The figure size, in inches.
+
+    Returns
+    -------
+    str
+        The path of the saved figure.
+    """
+    score_cols = [col for col in selection.columns if col.startswith("score_")]
+    grid = [float(col[len("score_"):]) for col in score_cols]
+    n = len(selection)
+    x = np.arange(n)
+    chosen = selection["jump_penalty"].to_numpy(dtype=float)
+    selected = selection["status"].isin(["best", "tie"]).to_numpy()
+
+    fig, axes = plt.subplots(2, 1, figsize=figsize, sharex=True,
+                             gridspec_kw={"height_ratios": [1, 1.4]})
+    # the candidates are evenly spaced rows whatever their values, so 5 and 100 both read
+    row_of = {lam: i for i, lam in enumerate(grid)}
+    rows = np.array([row_of.get(lam, np.nan) for lam in chosen])
+    if np.isnan(rows).any():           # a fallback penalty outside the grid gets a row of its own
+        extra = sorted(set(chosen[np.isnan(rows)]))
+        grid = sorted(set(grid) | set(extra))
+        row_of = {lam: i for i, lam in enumerate(grid)}
+        rows = np.array([row_of[lam] for lam in chosen])
+    axes[0].step(x, rows, where="post", color="#1c7ed6", lw=1.4)
+    axes[0].scatter(x[selected], rows[selected], color="#1c7ed6", s=22, zorder=3, label="Selected")
+    if (~selected).any():
+        axes[0].scatter(x[~selected], rows[~selected], facecolors="none", edgecolors="#868e96",
+                        s=40, zorder=3, label="Fallback (too little data)")
+    axes[0].set_yticks(range(len(grid)), [f"{lam:g}" for lam in grid])
+    axes[0].set(title=title, ylabel="Jump penalty")
+    axes[0].legend(loc="best", framealpha=.9)
+    axes[0].grid(alpha=.25)
+
+    scores = selection[score_cols].to_numpy(dtype=float).T        # candidates x refits
+    finite = scores[np.isfinite(scores)]
+    bound = float(np.quantile(np.abs(finite), .98)) if finite.size else 1.
+    image = axes[1].imshow(np.ma.masked_invalid(scores), aspect="auto", cmap="RdYlGn",
+                           vmin=-bound, vmax=bound, origin="lower", interpolation="nearest",
+                           extent=(-.5, n - .5, -.5, len(score_cols) - .5))
+    score_rows = {float(col[len("score_"):]): i for i, col in enumerate(score_cols)}
+    marks = [(i, score_rows[lam]) for i, lam in enumerate(chosen) if selected[i] and lam in score_rows]
+    if marks:
+        axes[1].scatter([m[0] for m in marks], [m[1] for m in marks], facecolors="none",
+                        edgecolors="black", s=46, lw=1.2)
+    axes[1].set_yticks(range(len(score_cols)), [col[len("score_"):] for col in score_cols])
+    axes[1].set(ylabel="Candidate penalty", xlabel="Refit date")
+    # attached to both panels so that they keep the same width and their refits line up
+    fig.colorbar(image, ax=list(axes), pad=.01, label="Validation score (Sharpe)")
+
+    step = max(1, int(np.ceil(n / 16)))
+    axes[1].set_xticks(x[::step], [str(date) for date in selection.index[::step]],
+                       rotation=45, ha="right")
+    axes[1].set_xlim(-.5, n - .5)
+    return _save(fig, filepath)
+
+
 def plot_inference(regimes: pd.DataFrame,
                    filepath: str,
                    bear_state: int = 1,
